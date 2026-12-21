@@ -1,0 +1,101 @@
+name: Build BYDAssistant IPA
+
+# 可選的自動化建置流程：在 macOS runner 上把本專案打包成 IPA。
+# 本機是 Windows，無法編譯或簽名 iOS App，此 workflow 需你把專案推到 GitHub 後手動觸發。
+# 注意：此 workflow 尚未在真實 runner 上驗證過，第一次執行可能需要微調 Xcode 版本。
+
+on:
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: '簽名模式'
+        required: true
+        default: 'unsigned'
+        type: choice
+        options:
+          - unsigned
+          - signed
+
+jobs:
+  build:
+    runs-on: macos-14
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: 確認 Xcode（使用 runner 預設版本）
+        run: |
+          xcode-select -p
+          xcodebuild -version
+
+      # ---------------------------------------------------------------- 未簽名 IPA
+      # 適合配合 Sideloadly / AltStore 在你自己的 Windows 或 Mac 上用 Apple ID 側載。
+      - name: 建置未簽名 IPA
+        if: inputs.mode == 'unsigned'
+        run: |
+          xcodebuild \
+            -project BYDAssistant.xcodeproj \
+            -scheme BYDAssistant \
+            -configuration Release \
+            -sdk iphoneos \
+            -derivedDataPath build \
+            CODE_SIGNING_ALLOWED=NO \
+            build
+          mkdir -p Payload
+          cp -R build/Build/Products/Release-iphoneos/BYDAssistant.app Payload/
+          zip -qry BYDAssistant-unsigned.ipa Payload
+          ls -lh BYDAssistant-unsigned.ipa
+
+      # ---------------------------------------------------------------- 已簽名 IPA
+      # 需要在 GitHub repo 的 Settings → Secrets and variables → Actions 新增：
+      #   SIGNING_CERT_P12       : 開發憑證 .p12 的 base64（security base64 編碼後的字串）
+      #   SIGNING_CERT_PASSWORD  : .p12 的匯入密碼
+      #   PROVISIONING_PROFILE   : .mobileprovision 的 base64
+      #   PROVISIONING_NAME      : 描述檔名稱（或 UUID）
+      #   DEVELOPMENT_TEAM_ID    : Apple Developer Team ID
+      # 免費 Apple ID 可先在自己的 Mac 用 Xcode 簽一次，再從 Keychain 匯出 p12、
+      # 從 ~/Library/MobileDevice/Provisioning Profiles 匯出描述檔。
+      - name: 匯入簽名材料
+        if: inputs.mode == 'signed'
+        env:
+          CERT_P12: ${{ secrets.SIGNING_CERT_P12 }}
+          CERT_PASS: ${{ secrets.SIGNING_CERT_PASSWORD }}
+          PROFILE_B64: ${{ secrets.PROVISIONING_PROFILE }}
+          KEYCHAIN_PASS: bydtemp
+        run: |
+          security create-keychain -p "$KEYCHAIN_PASS" build.keychain-db
+          security set-keychain-settings -lut 21600 build.keychain-db
+          security unlock-keychain -p "$KEYCHAIN_PASS" build.keychain-db
+          printf '%s' "$CERT_P12" | base64 --decode > cert.p12
+          security import cert.p12 -k build.keychain-db -P "$CERT_PASS" -A
+          security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "$KEYCHAIN_PASS" build.keychain-db
+          mkdir -p "$HOME/Library/MobileDevice/Provisioning Profiles"
+          printf '%s' "$PROFILE_B64" | base64 --decode > "$HOME/Library/MobileDevice/Provisioning Profiles/profile.mobileprovision"
+          security find-identity -v -p codesigning
+
+      - name: 建置並簽名 IPA
+        if: inputs.mode == 'signed'
+        env:
+          TEAM_ID: ${{ secrets.DEVELOPMENT_TEAM_ID }}
+          PROFILE_NAME: ${{ secrets.PROVISIONING_NAME }}
+        run: |
+          xcodebuild \
+            -project BYDAssistant.xcodeproj \
+            -scheme BYDAssistant \
+            -configuration Release \
+            -sdk iphoneos \
+            -derivedDataPath build \
+            CODE_SIGN_STYLE=Manual \
+            DEVELOPMENT_TEAM="$TEAM_ID" \
+            PROVISIONING_PROFILE_SPECIFIER="$PROFILE_NAME" \
+            build
+          mkdir -p Payload
+          cp -R build/Build/Products/Release-iphoneos/BYDAssistant.app Payload/
+          zip -qry BYDAssistant-signed.ipa Payload
+          ls -lh BYDAssistant-signed.ipa
+
+      - name: 上傳 IPA
+        uses: actions/upload-artifact@v4
+        with:
+          name: BYDAssistant-ipa
+          path: BYDAssistant-*.ipa
+          if-no-files-found: error
